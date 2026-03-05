@@ -18,7 +18,7 @@ use rand::{distr::Alphanumeric, rng, Rng};
 use serde::{Deserialize, Serialize};
 
 use unleash_api_client::api::{Feature, Features, Strategy};
-use unleash_api_client::client;
+use unleash_api_client::client::{self, StringFeaturesEnabled};
 use unleash_api_client::context::Context;
 use unleash_api_client::http::HttpClient;
 
@@ -158,7 +158,7 @@ enum UserFeatures {
     Unknown63,
 }
 
-fn client<C>(count: usize) -> client::Client<UserFeatures, C>
+fn client<C>(count: usize) -> client::Client<UserFeatures, C, StringFeaturesEnabled>
 where
     C: HttpClient + Default,
 {

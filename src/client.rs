@@ -3,6 +3,7 @@
 use std::collections::hash_map::HashMap;
 use std::default::Default;
 use std::fmt::{self, Debug, Display};
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -55,23 +56,43 @@ impl Variant {
     }
 }
 
+pub mod sealed {
+    pub trait StringFeatures {
+        const IS_STRING_FEATURES_ENABLED: bool;
+    }
+}
+pub struct StringFeaturesEnabled;
+
+impl sealed::StringFeatures for StringFeaturesEnabled {
+    const IS_STRING_FEATURES_ENABLED: bool = true;
+}
+
+pub struct StringFeaturesDisabled;
+
+impl sealed::StringFeatures for StringFeaturesDisabled {
+    const IS_STRING_FEATURES_ENABLED: bool = false;
+}
+
 // ----------------- ClientBuilder
 
-pub struct ClientBuilder {
+pub struct ClientBuilder<SF = StringFeaturesDisabled> {
     disable_metric_submission: bool,
-    enable_str_features: bool,
+    enable_str_features: PhantomData<fn() -> SF>,
     interval: u64,
     strategies: HashMap<String, strategy::Strategy>,
 }
 
-impl ClientBuilder {
+impl<SF> ClientBuilder<SF>
+where
+    SF: sealed::StringFeatures,
+{
     pub fn into_client<F, C>(
         self,
         api_url: &str,
         app_name: &str,
         instance_id: &str,
         authorization: Option<String>,
-    ) -> Result<Client<F, C>, C::Error>
+    ) -> Result<Client<F, C, SF>, C::Error>
     where
         F: EnumArray<CachedFeature> + Debug + DeserializeOwned + Serialize,
         C: HttpClient + Default,
@@ -102,9 +123,14 @@ impl ClientBuilder {
         self
     }
 
-    pub fn enable_string_features(mut self) -> Self {
-        self.enable_str_features = true;
-        self
+    pub fn enable_string_features(self) -> ClientBuilder<StringFeaturesEnabled> {
+        ClientBuilder {
+            enable_str_features: PhantomData,
+
+            disable_metric_submission: self.disable_metric_submission,
+            interval: self.interval,
+            strategies: self.strategies,
+        }
     }
 
     pub fn interval(mut self, interval: u64) -> Self {
@@ -122,7 +148,7 @@ impl Default for ClientBuilder {
     fn default() -> ClientBuilder {
         let result = ClientBuilder {
             disable_metric_submission: false,
-            enable_str_features: false,
+            enable_str_features: PhantomData,
             interval: 15000,
             strategies: Default::default(),
         };
@@ -230,7 +256,7 @@ where
     }
 }
 
-pub struct Client<F, C>
+pub struct Client<F, C, SF = StringFeaturesDisabled>
 where
     F: EnumArray<CachedFeature> + Debug + DeserializeOwned + Serialize,
     C: HttpClient,
@@ -238,7 +264,7 @@ where
     api_url: String,
     app_name: String,
     disable_metric_submission: bool,
-    enable_str_features: bool,
+    enable_str_features: PhantomData<fn() -> SF>,
     instance_id: String,
     connection_id: String,
     interval: u64,
@@ -430,10 +456,11 @@ where
     }
 }
 
-impl<F, C> Client<F, C>
+impl<F, C, SF> Client<F, C, SF>
 where
     F: EnumArray<CachedFeature> + Clone + Debug + DeserializeOwned + Serialize,
     C: HttpClient + Default,
+    SF: sealed::StringFeatures,
 {
     /// The cached state can be accessed. It may be uninitialised, and
     /// represents a point in time snapshot: subsequent calls may have wound the
@@ -474,55 +501,6 @@ where
         }
         let str_f = EnumToString(&feature_enum);
         self._get_variant(feature, str_f, context)
-    }
-
-    /// Determine what variant (if any) of the feature the given context is
-    /// selected for. This is a consistent selection within a feature only
-    /// - across different features with identical variant definitions,
-    ///   different variant selection will take place.
-    ///
-    /// The key used to hash is the first of the username, sessionid, the host
-    /// address, or a random string per call to get_variant.
-    pub fn get_variant_str(&self, feature_name: &str, context: &Context) -> Variant {
-        trace!("get_variant_Str: feature {feature_name} context {context:?}");
-        assert!(
-            self.enable_str_features,
-            "String feature lookup not enabled"
-        );
-        let cache = self.cached_state();
-        let cache = match cache.as_ref() {
-            None => {
-                trace!("get_variant_str: feature {feature_name} no cached state");
-                return Variant::disabled();
-            }
-            Some(cache) => cache,
-        };
-        let enabled = cache.is_enabled_str(feature_name, Some(context), false, &self.cached_state);
-        let feature = &cache.str_features.get(feature_name);
-        if !enabled {
-            // Count the disabled variant on the newly created, previously missing feature.
-            match feature {
-                Some(f) => {
-                    f.disabled_variant_count.fetch_add(1, Ordering::Relaxed);
-                }
-                None => {
-                    if let Some(fresh_cache) = self.cached_state().as_ref() {
-                        let _ = &fresh_cache
-                            .str_features
-                            .get(feature_name)
-                            .map(|f| f.disabled_variant_count.fetch_add(1, Ordering::Relaxed));
-                    }
-                }
-            }
-            return Variant::disabled();
-        }
-        match feature {
-            None => {
-                trace!("get_variant_str: feature {feature_name} enabled but not in cache");
-                Variant::disabled()
-            }
-            Some(feature) => self._get_variant(feature, feature_name, context),
-        }
     }
 
     fn _get_variant<N: Debug + Display>(
@@ -601,25 +579,6 @@ where
             Some(cache) => cache,
         };
         cache.is_enabled(feature_enum, context, default)
-    }
-
-    pub fn is_enabled_str(
-        &self,
-        feature_name: &str,
-        context: Option<&Context>,
-        default: bool,
-    ) -> bool {
-        trace!("is_enabled: feature_str {feature_name:?} default {default}, context {context:?}");
-        assert!(
-            self.enable_str_features,
-            "String feature lookup not enabled"
-        );
-        let cache = self.cached_state();
-        let cache = match cache.as_ref() {
-            None => return false,
-            Some(cache) => cache,
-        };
-        cache.is_enabled_str(feature_name, context, default, &self.cached_state)
     }
 
     /// Memoize new features into the cached state
@@ -714,7 +673,7 @@ where
                 );
             }
             // Only create metrics for used str_features.
-            if self.enable_str_features {
+            if SF::IS_STRING_FEATURES_ENABLED {
                 for (name, feature) in &old.str_features {
                     if feature.enabled.load(Ordering::Relaxed) != 0
                         || feature.disabled.load(Ordering::Relaxed) != 0
@@ -763,7 +722,7 @@ where
                                         &constraint.expression,
                                         ConstraintExpression::Unknown(..)
                                     ) {
-                                        warn!("Unknown or invalid constraint expression {:?} detected in strategy '{}' in feature toggle '{}'",  
+                                        warn!("Unknown or invalid constraint expression {:?} detected in strategy '{}' in feature toggle '{}'",
                                             serde_json::to_string(&constraint.expression),
                                             strategy.name,
                                             feature.name);
@@ -859,6 +818,72 @@ where
                 }
             }
         }
+    }
+}
+
+impl<F, C> Client<F, C, StringFeaturesEnabled>
+where
+    F: EnumArray<CachedFeature> + Clone + Debug + DeserializeOwned + Serialize,
+    C: HttpClient + Default,
+{
+    /// Determine what variant (if any) of the feature the given context is
+    /// selected for. This is a consistent selection within a feature only
+    /// - across different features with identical variant definitions,
+    ///   different variant selection will take place.
+    ///
+    /// The key used to hash is the first of the username, sessionid, the host
+    /// address, or a random string per call to get_variant.
+    pub fn get_variant_str(&self, feature_name: &str, context: &Context) -> Variant {
+        trace!("get_variant_Str: feature {feature_name} context {context:?}");
+        let cache = self.cached_state();
+        let cache = match cache.as_ref() {
+            None => {
+                trace!("get_variant_str: feature {feature_name} no cached state");
+                return Variant::disabled();
+            }
+            Some(cache) => cache,
+        };
+        let enabled = cache.is_enabled_str(feature_name, Some(context), false, &self.cached_state);
+        let feature = &cache.str_features.get(feature_name);
+        if !enabled {
+            // Count the disabled variant on the newly created, previously missing feature.
+            match feature {
+                Some(f) => {
+                    f.disabled_variant_count.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {
+                    if let Some(fresh_cache) = self.cached_state().as_ref() {
+                        let _ = &fresh_cache
+                            .str_features
+                            .get(feature_name)
+                            .map(|f| f.disabled_variant_count.fetch_add(1, Ordering::Relaxed));
+                    }
+                }
+            }
+            return Variant::disabled();
+        }
+        match feature {
+            None => {
+                trace!("get_variant_str: feature {feature_name} enabled but not in cache");
+                Variant::disabled()
+            }
+            Some(feature) => self._get_variant(feature, feature_name, context),
+        }
+    }
+
+    pub fn is_enabled_str(
+        &self,
+        feature_name: &str,
+        context: Option<&Context>,
+        default: bool,
+    ) -> bool {
+        trace!("is_enabled: feature_str {feature_name:?} default {default}, context {context:?}");
+        let cache = self.cached_state();
+        let cache = match cache.as_ref() {
+            None => return false,
+            Some(cache) => cache,
+        };
+        cache.is_enabled_str(feature_name, context, default, &self.cached_state)
     }
 }
 
